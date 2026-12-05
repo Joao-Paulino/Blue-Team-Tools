@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pqc_check.sh (v2.4) - per-site (SNI) TLS posture check for the post-quantum transition.
+# pqc_check.sh (v2.5) - per-site (SNI) TLS posture check for the post-quantum transition.
 #
 # For each domain it records:
 #   - PQC hybrid key exchange groups accepted on TLS 1.3 (X25519MLKEM768 and others)
@@ -20,7 +20,14 @@
 #   <site_name>          the IP is resolved from DNS (A and/or AAAA, see IP_FAMILY)
 #
 # Environment variables:
-#   TIMEOUT    seconds per probe (default: 10)
+#   TIMEOUT    hard limit in seconds for each probe (default: 10). A probe still running
+#              after TIMEOUT gets SIGTERM, then SIGKILL 2 seconds later.
+#   SITE_TIMEOUT  maximum seconds spent on one address (default: 120). When it runs out
+#              the remaining probes are skipped and marked "skipped".
+#   MAX_PROBE_TIMEOUTS  probes that may time out on one address before the rest are
+#              skipped (default: 2). A site whose first handshake times out is
+#              reported TIMEOUT straight away.
+#   DNS_TIMEOUT  hard limit in seconds for each DNS lookup (default: 5)
 #   PORT       TCP port (default: 443)
 #   OPENSSL    openssl binary to use (default: openssl; PQC probes need 3.5+)
 #   IP_FAMILY  which DNS addresses to test for <site_name> lines (default: auto)
@@ -65,20 +72,30 @@ LEGACY_CIPHERS=(
 # getent ahostsv6 can return IPv4-mapped addresses (::ffff:a.b.c.d) for IPv4-only hosts:
 # those are dropped so a host without AAAA is never reported as reachable over IPv6.
 resolve_target() {
-  local host="$1" fam="$2"
+  local host="$1" fam="$2" dt="${DNS_TIMEOUT:-5}"
   if command -v dig >/dev/null 2>&1; then
     if [[ "$fam" == 4 ]]; then
-      dig +short A "$host" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1
+      hard_timeout "$dt" dig +short A "$host" +time=2 +tries=1 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1
     else
-      dig +short AAAA "$host" | grep -iE '^[0-9a-f:.]*:[0-9a-f:.]*$' | grep -viE '^::ffff:' | head -n1
+      hard_timeout "$dt" dig +short AAAA "$host" +time=2 +tries=1 2>/dev/null | grep -iE '^[0-9a-f:.]*:[0-9a-f:.]*$' | grep -viE '^::ffff:' | head -n1
     fi
   elif command -v getent >/dev/null 2>&1; then
     if [[ "$fam" == 4 ]]; then
-      getent ahostsv4 "$host" | awk '{print $1; exit}'
+      hard_timeout "$dt" getent ahostsv4 "$host" | awk '{print $1; exit}'
     else
-      getent ahostsv6 "$host" | awk 'tolower($1) !~ /^::ffff:/ {print $1; exit}'
+      hard_timeout "$dt" getent ahostsv6 "$host" | awk 'tolower($1) !~ /^::ffff:/ {print $1; exit}'
     fi
   fi
+}
+
+# hard_timeout <seconds> <command...>: runs the command with a hard limit. SIGTERM at
+# <seconds>, then SIGKILL 2 seconds later if it is still alive (-k), so a process that
+# ignores or never sees SIGTERM cannot block the run. Exit 124 or 137 means it timed out.
+# TO and TO_KILL are set at startup; without them (sourced by the tests) the command runs as is.
+hard_timeout() {
+  local secs="$1"; shift
+  if [[ -n "${TO:-}" ]]; then "$TO" ${TO_KILL:+-k "$TO_KILL"} "$secs" "$@"
+  else "$@"; fi
 }
 
 # Strip [ ] from an IPv6 literal written as [2001:db8::1]
@@ -121,13 +138,31 @@ join_or_none() {
   echo "${out:-none}"
 }
 
+# join_or_skipped <complete 0|1> [items...]: like join_or_none, but a check that did not
+# finish (timeout or time budget) and found nothing is "skipped", not "none".
+join_or_skipped() {
+  local done="$1"; shift
+  if (( ! done )) && [[ $# -eq 0 ]]; then echo "skipped"; else join_or_none "$@"; fi
+}
+
+# budget_left: true while the current address still has time and timeout allowance
+budget_left() {
+  (( n_timeouts < MAX_PROBE_TIMEOUTS && SECONDS - site_start < SITE_TIMEOUT ))
+}
+
 sanitize() { printf '%s' "$1" | tr ',\n' ';;'; }
 
 # s_client wrapper: s_client_run <ip> <site> [extra openssl args...]
+# When the probe hits TIMEOUT a PROBE_TIMED_OUT line is added to the output (see timed_out).
 s_client_run() {
-  local ip="$1" site="$2"; shift 2
-  echo | $TO "$TIMEOUT" "$OPENSSL" s_client -connect "$(connect_addr "$ip" "$PORT")" -servername "$site" "$@" 2>&1
+  local ip="$1" site="$2" rc; shift 2
+  echo | hard_timeout "$TIMEOUT" "$OPENSSL" s_client -connect "$(connect_addr "$ip" "$PORT")" -servername "$site" "$@" 2>&1
+  rc=${PIPESTATUS[1]}
+  if [[ $rc -eq 124 || $rc -eq 137 ]]; then echo "PROBE_TIMED_OUT"; fi
 }
+
+# Did this s_client_run output come from a probe that hit TIMEOUT?
+timed_out() { grep -q '^PROBE_TIMED_OUT$' <<<"$1"; }
 
 # Did the handshake complete? (a cipher other than NONE was negotiated)
 handshake_ok() {
@@ -146,11 +181,11 @@ can_offer_cipher() {
 
 # Plain TCP reachability of ip:port (bash /dev/tcp), so "unreachable" is never reported as "clean".
 tcp_open() {
-  $TO "$TIMEOUT" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" >/dev/null 2>&1
+  hard_timeout "$TIMEOUT" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" >/dev/null 2>&1
 }
 
 # probe_proto <ip> <site> <openssl flag> <protocol regex> <cipher-list flag or empty>
-# Prints yes / no / untestable. Pre-check: if the LOCAL openssl cannot offer any cipher for
+# Prints yes / no / untestable / timeout. Pre-check: if the LOCAL openssl cannot offer any cipher for
 # that version it is "untestable" (never "no"). The negotiated protocol is read from the
 # "Protocol : TLSv1.x" session line, because the "New, TLSvX" line shows the cipher's minimum version.
 probe_proto() {
@@ -160,7 +195,8 @@ probe_proto() {
   fi
   if [[ "$3" == "-tls1_3" ]]; then out="$(s_client_run "$1" "$2" "$3")"
   else out="$(s_client_run "$1" "$2" "$3" -cipher 'ALL:@SECLEVEL=0')"; fi
-  if handshake_ok "$out" && grep -qE "^ *Protocol( version)? *: *$4 *\$" <<<"$out"; then echo "yes"
+  if timed_out "$out"; then echo "timeout"
+  elif handshake_ok "$out" && grep -qE "^ *Protocol( version)? *: *$4 *\$" <<<"$out"; then echo "yes"
   elif local_unsupported "$out"; then echo "untestable"
   else echo "no"; fi
 }
@@ -171,6 +207,9 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 SITES_FILE="${1:?usage: $0 sites.txt [results.csv]}"
 OUT_CSV="${2:-pqc_results_$(date -u +%Y%m%dT%H%M%SZ).csv}"
 TIMEOUT="${TIMEOUT:-10}"
+SITE_TIMEOUT="${SITE_TIMEOUT:-120}"
+MAX_PROBE_TIMEOUTS="${MAX_PROBE_TIMEOUTS:-2}"
+DNS_TIMEOUT="${DNS_TIMEOUT:-5}"
 PORT="${PORT:-443}"
 OPENSSL="${OPENSSL:-openssl}"
 IP_FAMILY="${IP_FAMILY:-auto}"
@@ -188,6 +227,13 @@ elif command -v gtimeout >/dev/null 2>&1; then
 else
   echo "ERROR: timeout/gtimeout not found" >&2; exit 1
 fi
+# -k (kill after) turns the limit into a hard one; very old or BusyBox builds may lack it
+TO_KILL=2
+"$TO" -k 1 1 true >/dev/null 2>&1 || TO_KILL=""
+
+for v in TIMEOUT SITE_TIMEOUT MAX_PROBE_TIMEOUTS DNS_TIMEOUT; do
+  [[ "${!v}" =~ ^[0-9]+$ && "${!v}" -gt 0 ]] || { echo "ERROR: $v must be a positive whole number of seconds (got: ${!v})" >&2; exit 1; }
+done
 
 command -v "$OPENSSL" >/dev/null 2>&1 || { echo "ERROR: $OPENSSL not found" >&2; exit 1; }
 [[ -f "$SITES_FILE" ]] || { echo "ERROR: file not found: $SITES_FILE" >&2; exit 1; }
@@ -209,12 +255,17 @@ fi
 
 echo "ip,site,port,checked_at_utc,pqc_status,pqc_groups_accepted,pqc_groups_untestable,classical_group_negotiated,tls_versions_accepted,tls_versions_untestable,tls12_legacy_accepted,tls12_legacy_untestable,cert_pubkey,cert_sigalg,cert_issuer,cert_not_after,ip_family" > "$OUT_CSV"
 
+# Progress counter: the number of target lines (not blank, not comments)
+n_total="$(tr -d '\r' < "$SITES_FILE" | grep -cvE '^[[:space:]]*(#|$)')"
+n_site=0
+
 # "|| [[ -n $line ]]" keeps a last line that has no trailing newline;
 # stripping \r accepts files saved with Windows (CRLF) line endings.
 while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line%$'\r'}"
   read -r f1 f2 _ <<<"$line"
   [[ -z "${f1:-}" || "$f1" == \#* ]] && continue
+  n_site=$((n_site + 1))
 
   given_ip=""; raw_line="$f1"
   if [[ -n "${f2:-}" ]]; then given_ip="$f1"; raw_line="$f2"; fi
@@ -224,6 +275,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   site="${site%%/*}"
   site="${site%%:*}"
   [[ -z "$site" ]] && continue
+
+  echo "[$n_site/$n_total] $site ..."
 
   # One "<family> <ip>" line per address to test
   if [[ -n "$given_ip" ]]; then
@@ -251,8 +304,18 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       continue
     fi
 
-    # 1. Certificate inventory for this SNI
-    leaf="$(s_client_run "$ip" "$site" 2>/dev/null | "$OPENSSL" x509 2>/dev/null)"
+    site_start=$SECONDS; n_timeouts=0
+
+    # 1. First handshake, also the certificate inventory for this SNI. A server that accepts
+    #    TCP but gives no TLS answer within TIMEOUT would stall every later probe: skip it.
+    out="$(s_client_run "$ip" "$site")"
+    if timed_out "$out"; then
+      printf '%s,%s,%s,%s,TIMEOUT,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,%s\n' \
+        "$ip" "$site" "$PORT" "$ts" "$fam" >> "$OUT_CSV"
+      echo "[TIMEOUT] $site via $(connect_addr "$ip" "$PORT") no TLS answer within ${TIMEOUT}s, skipped"
+      continue
+    fi
+    leaf="$("$OPENSSL" x509 2>/dev/null <<<"$out")"
     issuer="none"; not_after="none"; cert_pubkey="none"; cert_sigalg="none"
     if [[ -n "$leaf" ]]; then
       meta="$("$OPENSSL" x509 -noout -issuer -enddate <<<"$leaf" 2>/dev/null)"
@@ -274,9 +337,46 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       cert_sigalg="${cert_sigalg:-none}"
     fi
 
-    # 2. TLS versions accepted
-    v_ok=(); v_untest=()
+    # The remaining probes run in order of importance (PQC first). A probe that times out,
+    # or SITE_TIMEOUT running out, leaves its check incomplete; once MAX_PROBE_TIMEOUTS
+    # probes timed out the rest are skipped. An incomplete check with nothing found is
+    # reported "skipped" (what was found before the cut-off is still reported).
+
+    # 2. PQC hybrid groups, one probe per group (TLS 1.3 only)
+    g_ok=(); g_untest=(); g_done=1
+    for g in "${PQC_GROUPS[@]}"; do
+      budget_left || { g_done=0; break; }
+      out="$(s_client_run "$ip" "$site" -tls1_3 -groups "$g")"
+      if timed_out "$out"; then
+        n_timeouts=$((n_timeouts + 1)); g_done=0
+      elif local_unsupported "$out"; then
+        g_untest+=("$g")
+      elif grep -qiE "(Negotiated TLS1.3 group|Server Temp Key): *$g" <<<"$out"; then
+        g_ok+=("$g")
+      fi
+    done
+    pqc_groups="$(join_or_skipped "$g_done" "${g_ok[@]+"${g_ok[@]}"}")"
+    pqc_untest="$(join_or_none "${g_untest[@]+"${g_untest[@]}"}")"
+
+    # 3. Classical group negotiated on TLS 1.3 when PQC is not offered
+    classical="skipped"
+    if budget_left; then
+      out="$(s_client_run "$ip" "$site" -tls1_3 -groups X25519:secp256r1:secp384r1)"
+      if timed_out "$out"; then
+        n_timeouts=$((n_timeouts + 1))
+      else
+        classical="$(sed -n 's/.*Negotiated TLS1.3 group: *//p' <<<"$out" | head -n1)"
+        [[ -z "$classical" ]] && classical="$(sed -n 's/^Server Temp Key: *//p' <<<"$out" | head -n1 \
+            | awk -F', *' '{ if ($1 == "ECDH" || $1 == "DH") print $2; else print $1 }')"
+        handshake_ok "$out" || classical=""
+        classical="$(sanitize "${classical:-none}")"
+      fi
+    fi
+
+    # 4. TLS versions accepted
+    v_ok=(); v_untest=(); v_done=1
     for entry in "${TLS_VERSIONS[@]}"; do
+      budget_left || { v_done=0; break; }
       label="${entry%%:*}"; flag="${entry#*:}"
       case "$label" in
         1.3) re='TLSv1\.3' ;;
@@ -287,36 +387,18 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       case "$(probe_proto "$ip" "$site" "$flag" "$re")" in
         yes) v_ok+=("$label") ;;
         untestable) v_untest+=("$label") ;;
+        timeout) n_timeouts=$((n_timeouts + 1)); v_done=0 ;;
       esac
     done
-    tls_versions="$(join_or_none "${v_ok[@]+"${v_ok[@]}"}")"
+    tls_versions="$(join_or_skipped "$v_done" "${v_ok[@]+"${v_ok[@]}"}")"
     tls_untest="$(join_or_none "${v_untest[@]+"${v_untest[@]}"}")"
-
-    # 3. Classical group negotiated on TLS 1.3 when PQC is not offered
-    out="$(s_client_run "$ip" "$site" -tls1_3 -groups X25519:secp256r1:secp384r1)"
-    classical="$(sed -n 's/.*Negotiated TLS1.3 group: *//p' <<<"$out" | head -n1)"
-    [[ -z "$classical" ]] && classical="$(sed -n 's/^Server Temp Key: *//p' <<<"$out" | head -n1 \
-        | awk -F', *' '{ if ($1 == "ECDH" || $1 == "DH") print $2; else print $1 }')"
-    handshake_ok "$out" || classical=""
-    classical="$(sanitize "${classical:-none}")"
-
-    # 4. PQC hybrid groups, one probe per group (TLS 1.3 only)
-    g_ok=(); g_untest=()
-    for g in "${PQC_GROUPS[@]}"; do
-      out="$(s_client_run "$ip" "$site" -tls1_3 -groups "$g")"
-      if local_unsupported "$out"; then
-        g_untest+=("$g")
-      elif grep -qiE "(Negotiated TLS1.3 group|Server Temp Key): *$g" <<<"$out"; then
-        g_ok+=("$g")
-      fi
-    done
-    pqc_groups="$(join_or_none "${g_ok[@]+"${g_ok[@]}"}")"
-    pqc_untest="$(join_or_none "${g_untest[@]+"${g_untest[@]}"}")"
 
     if [[ " ${g_ok[*]-} " == *" X25519MLKEM768 "* ]]; then
       pqc_status="PASS"
     elif [[ ${#g_ok[@]} -gt 0 ]]; then
       pqc_status="OTHER_HYBRID"
+    elif (( ! g_done )); then
+      pqc_status="TIMEOUT"
     elif [[ "$tls_versions" == "none" && "$classical" == "none" ]]; then
       pqc_status="UNREACHABLE"
     elif [[ ${#g_untest[@]} -eq ${#PQC_GROUPS[@]} ]]; then
@@ -326,22 +408,26 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     fi
 
     # 5. Legacy TLS 1.2 ciphers still accepted
-    c_ok=(); c_untest=()
+    c_ok=(); c_untest=(); c_done=1
     for c in "${LEGACY_CIPHERS[@]}"; do
       if ! can_offer_cipher "$c"; then
         c_untest+=("$c"); continue
       fi
+      budget_left || { c_done=0; continue; }
       out="$(s_client_run "$ip" "$site" -tls1_2 -cipher "$c:@SECLEVEL=0")"
-      grep -q "Cipher is $c" <<<"$out" && c_ok+=("$c")
+      if timed_out "$out"; then n_timeouts=$((n_timeouts + 1)); c_done=0
+      elif grep -q "Cipher is $c" <<<"$out"; then c_ok+=("$c"); fi
     done
-    legacy="$(join_or_none "${c_ok[@]+"${c_ok[@]}"}")"
+    legacy="$(join_or_skipped "$c_done" "${c_ok[@]+"${c_ok[@]}"}")"
     legacy_untest="$(join_or_none "${c_untest[@]+"${c_untest[@]}"}")"
 
     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
       "$ip" "$site" "$PORT" "$ts" "$pqc_status" "$pqc_groups" "$pqc_untest" "$classical" \
       "$tls_versions" "$tls_untest" "$legacy" "$legacy_untest" \
       "$cert_pubkey" "$cert_sigalg" "$issuer" "$not_after" "$fam" >> "$OUT_CSV"
-    echo "[$pqc_status] $site via $(connect_addr "$ip" "$PORT") pqc=$pqc_groups classical=$classical tls=$tls_versions legacy=$legacy cert=$cert_pubkey/$cert_sigalg until=$not_after"
+    slow=""
+    (( n_timeouts > 0 )) && slow=" slow: $n_timeouts probe(s) timed out"
+    echo "[$pqc_status] $site via $(connect_addr "$ip" "$PORT") pqc=$pqc_groups classical=$classical tls=$tls_versions legacy=$legacy cert=$cert_pubkey/$cert_sigalg until=$not_after ($((SECONDS - site_start))s)$slow"
   done <<<"$targets"
 done < "$SITES_FILE"
 
