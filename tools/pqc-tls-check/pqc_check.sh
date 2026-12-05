@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pqc_check.sh (v2.3) - per-site (SNI) TLS posture check for the post-quantum transition.
+# pqc_check.sh (v2.4) - per-site (SNI) TLS posture check for the post-quantum transition.
 #
 # For each domain it records:
 #   - PQC hybrid key exchange groups accepted on TLS 1.3 (X25519MLKEM768 and others)
@@ -15,24 +15,25 @@
 #   ./pqc_check.sh sites.txt [results.csv]
 #
 # sites.txt: one target per line (comments starting with # and blank lines ignored):
-#   <ip> <site_name>     connect to <ip>, send <site_name> as SNI
-#   <site_name>          the IP is resolved from DNS
+#   <ip> <site_name>     connect to <ip> (IPv4 or IPv6, e.g. 2001:db8::10 or [2001:db8::10]),
+#                        send <site_name> as SNI
+#   <site_name>          the IP is resolved from DNS (A and/or AAAA, see IP_FAMILY)
 #
 # Environment variables:
-#   TIMEOUT  seconds per probe (default: 10)
-#   PORT     TCP port (default: 443)
-#   OPENSSL  openssl binary to use (default: openssl; PQC probes need 3.5+)
+#   TIMEOUT    seconds per probe (default: 10)
+#   PORT       TCP port (default: 443)
+#   OPENSSL    openssl binary to use (default: openssl; PQC probes need 3.5+)
+#   IP_FAMILY  which DNS addresses to test for <site_name> lines (default: auto)
+#                auto  IPv4 if the site has an A record, otherwise IPv6
+#                4     IPv4 only
+#                6     IPv6 only
+#                both  one CSV row for IPv4 and one for IPv6
+#              With 4, 6 or both, a family with no address gets a NO_ADDRESS row.
 #
 # "untestable" means the LOCAL openssl cannot offer that group, version or cipher.
 # It never means the server rejects it.
 
 set -uo pipefail
-
-SITES_FILE="${1:?usage: $0 sites.txt [results.csv]}"
-OUT_CSV="${2:-pqc_results_$(date -u +%Y%m%dT%H%M%SZ).csv}"
-TIMEOUT="${TIMEOUT:-10}"
-PORT="${PORT:-443}"
-OPENSSL="${OPENSSL:-openssl}"
 
 # Hybrid key exchange groups (TLS 1.3). X25519MLKEM768 is the PASS criterion.
 PQC_GROUPS=(
@@ -59,31 +60,58 @@ LEGACY_CIPHERS=(
   "DES-CBC3-SHA"
 )
 
-# timeout is GNU coreutils; macOS usually has it as gtimeout (brew install coreutils)
-if command -v timeout >/dev/null 2>&1; then
-  TO=timeout
-elif command -v gtimeout >/dev/null 2>&1; then
-  TO=gtimeout
-else
-  echo "ERROR: timeout/gtimeout not found" >&2; exit 1
-fi
-
-command -v "$OPENSSL" >/dev/null 2>&1 || { echo "ERROR: $OPENSSL not found" >&2; exit 1; }
-[[ -f "$SITES_FILE" ]] || { echo "ERROR: file not found: $SITES_FILE" >&2; exit 1; }
-
-OPENSSL_VER="$("$OPENSSL" version)"
-case "$OPENSSL_VER" in
-  *"OpenSSL 3.5"*|*"OpenSSL 3.6"*|*"OpenSSL 4."*) ;;
-  *) echo "WARNING: $OPENSSL_VER may not support the PQC groups (need 3.5+). Unsupported groups are reported as untestable." >&2 ;;
-esac
-
+# resolve_target <host> <4|6>: prints the first address of that family, or nothing.
+# dig +short also prints CNAME targets, so only lines shaped like an address are kept.
+# getent ahostsv6 can return IPv4-mapped addresses (::ffff:a.b.c.d) for IPv4-only hosts:
+# those are dropped so a host without AAAA is never reported as reachable over IPv6.
 resolve_target() {
-  local host="$1"
+  local host="$1" fam="$2"
   if command -v dig >/dev/null 2>&1; then
-    dig +short A "$host" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1
+    if [[ "$fam" == 4 ]]; then
+      dig +short A "$host" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1
+    else
+      dig +short AAAA "$host" | grep -iE '^[0-9a-f:.]*:[0-9a-f:.]*$' | grep -viE '^::ffff:' | head -n1
+    fi
   elif command -v getent >/dev/null 2>&1; then
-    getent ahostsv4 "$host" | awk '{print $1; exit}'
+    if [[ "$fam" == 4 ]]; then
+      getent ahostsv4 "$host" | awk '{print $1; exit}'
+    else
+      getent ahostsv6 "$host" | awk 'tolower($1) !~ /^::ffff:/ {print $1; exit}'
+    fi
   fi
+}
+
+# Strip [ ] from an IPv6 literal written as [2001:db8::1]
+strip_brackets() { local a="${1#[}"; echo "${a%]}"; }
+
+# host:port for openssl -connect; IPv6 literals need brackets ([2001:db8::1]:443)
+connect_addr() {
+  if [[ "$1" == *:* ]]; then echo "[$1]:$2"; else echo "$1:$2"; fi
+}
+
+# Address family of an IP literal (6 if it has a colon), for the CSV ip_family column
+ip_family_of() {
+  if [[ "$1" == *:* ]]; then echo 6
+  elif [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo 4
+  else echo unknown; fi
+}
+
+# targets_for <site>: prints one "<family> <ip or empty>" line per address to test,
+# according to IP_FAMILY. An empty ip means that family has no address.
+targets_for() {
+  local site="$1" a4 a6
+  case "$IP_FAMILY" in
+    4)    echo "4 $(resolve_target "$site" 4)" ;;
+    6)    echo "6 $(resolve_target "$site" 6)" ;;
+    both) echo "4 $(resolve_target "$site" 4)"; echo "6 $(resolve_target "$site" 6)" ;;
+    *)    a4="$(resolve_target "$site" 4)"
+          if [[ -n "$a4" ]]; then echo "4 $a4"
+          else
+            a6="$(resolve_target "$site" 6)"
+            # last resort (old behaviour): let openssl resolve the name itself
+            if [[ -n "$a6" ]]; then echo "6 $a6"; else echo "auto $site"; fi
+          fi ;;
+  esac
 }
 
 # join: prints args joined by ';' or "none"
@@ -98,7 +126,7 @@ sanitize() { printf '%s' "$1" | tr ',\n' ';;'; }
 # s_client wrapper: s_client_run <ip> <site> [extra openssl args...]
 s_client_run() {
   local ip="$1" site="$2"; shift 2
-  echo | $TO "$TIMEOUT" "$OPENSSL" s_client -connect "$ip:$PORT" -servername "$site" "$@" 2>&1
+  echo | $TO "$TIMEOUT" "$OPENSSL" s_client -connect "$(connect_addr "$ip" "$PORT")" -servername "$site" "$@" 2>&1
 }
 
 # Did the handshake complete? (a cipher other than NONE was negotiated)
@@ -137,7 +165,40 @@ probe_proto() {
   else echo "no"; fi
 }
 
-echo "ip,site,port,checked_at_utc,pqc_status,pqc_groups_accepted,pqc_groups_untestable,classical_group_negotiated,tls_versions_accepted,tls_versions_untestable,tls12_legacy_accepted,tls12_legacy_untestable,cert_pubkey,cert_sigalg,cert_issuer,cert_not_after" > "$OUT_CSV"
+# Sourcing the script (as the tests do) loads the functions only.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
+SITES_FILE="${1:?usage: $0 sites.txt [results.csv]}"
+OUT_CSV="${2:-pqc_results_$(date -u +%Y%m%dT%H%M%SZ).csv}"
+TIMEOUT="${TIMEOUT:-10}"
+PORT="${PORT:-443}"
+OPENSSL="${OPENSSL:-openssl}"
+IP_FAMILY="${IP_FAMILY:-auto}"
+
+case "$IP_FAMILY" in
+  auto|4|6|both) ;;
+  *) echo "ERROR: IP_FAMILY must be auto, 4, 6 or both (got: $IP_FAMILY)" >&2; exit 1 ;;
+esac
+
+# timeout is GNU coreutils; macOS usually has it as gtimeout (brew install coreutils)
+if command -v timeout >/dev/null 2>&1; then
+  TO=timeout
+elif command -v gtimeout >/dev/null 2>&1; then
+  TO=gtimeout
+else
+  echo "ERROR: timeout/gtimeout not found" >&2; exit 1
+fi
+
+command -v "$OPENSSL" >/dev/null 2>&1 || { echo "ERROR: $OPENSSL not found" >&2; exit 1; }
+[[ -f "$SITES_FILE" ]] || { echo "ERROR: file not found: $SITES_FILE" >&2; exit 1; }
+
+OPENSSL_VER="$("$OPENSSL" version)"
+case "$OPENSSL_VER" in
+  *"OpenSSL 3.5"*|*"OpenSSL 3.6"*|*"OpenSSL 4."*) ;;
+  *) echo "WARNING: $OPENSSL_VER may not support the PQC groups (need 3.5+). Unsupported groups are reported as untestable." >&2 ;;
+esac
+
+echo "ip,site,port,checked_at_utc,pqc_status,pqc_groups_accepted,pqc_groups_untestable,classical_group_negotiated,tls_versions_accepted,tls_versions_untestable,tls12_legacy_accepted,tls12_legacy_untestable,cert_pubkey,cert_sigalg,cert_issuer,cert_not_after,ip_family" > "$OUT_CSV"
 
 # "|| [[ -n $line ]]" keeps a last line that has no trailing newline;
 # stripping \r accepts files saved with Windows (CRLF) line endings.
@@ -155,108 +216,124 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   site="${site%%:*}"
   [[ -z "$site" ]] && continue
 
-  if [[ -n "$given_ip" ]]; then ip="$given_ip"
-  else resolved_ip="$(resolve_target "$site" || true)"; ip="${resolved_ip:-$site}"; fi
-  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-  if ! tcp_open "$ip" "$PORT"; then
-    printf '%s,%s,%s,%s,UNREACHABLE,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown\n' \
-      "$ip" "$site" "$PORT" "$ts" >> "$OUT_CSV"
-    echo "[UNREACHABLE] $site via $ip:$PORT"
-    continue
-  fi
-
-  # 1. Certificate inventory for this SNI
-  leaf="$(s_client_run "$ip" "$site" 2>/dev/null | "$OPENSSL" x509 2>/dev/null)"
-  issuer="none"; not_after="none"; cert_pubkey="none"; cert_sigalg="none"
-  if [[ -n "$leaf" ]]; then
-    meta="$("$OPENSSL" x509 -noout -issuer -enddate <<<"$leaf" 2>/dev/null)"
-    issuer="$(grep '^issuer=' <<<"$meta" | sed 's/^issuer=//')"
-    not_after="$(grep '^notAfter=' <<<"$meta" | sed 's/^notAfter=//')"
-    text="$("$OPENSSL" x509 -noout -text <<<"$leaf" 2>/dev/null)"
-    cert_sigalg="$(awk '/Signature Algorithm:/ {print $3; exit}' <<<"$text")"
-    keyalg="$(awk -F': *' '/Public Key Algorithm:/ {print $2; exit}' <<<"$text")"
-    bits="$(grep -oE 'Public-Key: \([0-9]+ bit\)' <<<"$text" | grep -oE '[0-9]+' | head -n1)"
-    curve="$(awk -F': *' '/ASN1 OID:/ {print $2; exit}' <<<"$text")"
-    case "$keyalg" in
-      rsaEncryption)  cert_pubkey="RSA-${bits:-?}" ;;
-      id-ecPublicKey) cert_pubkey="EC-${curve:-?}" ;;
-      "")             cert_pubkey="none" ;;
-      *)              cert_pubkey="${keyalg}${bits:+-$bits}" ;;
-    esac
-    issuer="$(sanitize "${issuer:-none}")"
-    not_after="${not_after:-none}"
-    cert_sigalg="${cert_sigalg:-none}"
-  fi
-
-  # 2. TLS versions accepted
-  v_ok=(); v_untest=()
-  for entry in "${TLS_VERSIONS[@]}"; do
-    label="${entry%%:*}"; flag="${entry#*:}"
-    case "$label" in
-      1.3) re='TLSv1\.3' ;;
-      1.2) re='TLSv1\.2' ;;
-      1.1) re='TLSv1\.1' ;;
-      1.0) re='TLSv1(\.0)?' ;;
-    esac
-    case "$(probe_proto "$ip" "$site" "$flag" "$re")" in
-      yes) v_ok+=("$label") ;;
-      untestable) v_untest+=("$label") ;;
-    esac
-  done
-  tls_versions="$(join_or_none "${v_ok[@]+"${v_ok[@]}"}")"
-  tls_untest="$(join_or_none "${v_untest[@]+"${v_untest[@]}"}")"
-
-  # 3. Classical group negotiated on TLS 1.3 when PQC is not offered
-  out="$(s_client_run "$ip" "$site" -tls1_3 -groups X25519:secp256r1:secp384r1)"
-  classical="$(sed -n 's/.*Negotiated TLS1.3 group: *//p' <<<"$out" | head -n1)"
-  [[ -z "$classical" ]] && classical="$(sed -n 's/^Server Temp Key: *//p' <<<"$out" | head -n1 \
-      | awk -F', *' '{ if ($1 == "ECDH" || $1 == "DH") print $2; else print $1 }')"
-  handshake_ok "$out" || classical=""
-  classical="$(sanitize "${classical:-none}")"
-
-  # 4. PQC hybrid groups, one probe per group (TLS 1.3 only)
-  g_ok=(); g_untest=()
-  for g in "${PQC_GROUPS[@]}"; do
-    out="$(s_client_run "$ip" "$site" -tls1_3 -groups "$g")"
-    if local_unsupported "$out"; then
-      g_untest+=("$g")
-    elif grep -qiE "(Negotiated TLS1.3 group|Server Temp Key): *$g" <<<"$out"; then
-      g_ok+=("$g")
-    fi
-  done
-  pqc_groups="$(join_or_none "${g_ok[@]+"${g_ok[@]}"}")"
-  pqc_untest="$(join_or_none "${g_untest[@]+"${g_untest[@]}"}")"
-
-  if [[ " ${g_ok[*]-} " == *" X25519MLKEM768 "* ]]; then
-    pqc_status="PASS"
-  elif [[ ${#g_ok[@]} -gt 0 ]]; then
-    pqc_status="OTHER_HYBRID"
-  elif [[ "$tls_versions" == "none" && "$classical" == "none" ]]; then
-    pqc_status="UNREACHABLE"
-  elif [[ ${#g_untest[@]} -eq ${#PQC_GROUPS[@]} ]]; then
-    pqc_status="UNTESTABLE"
+  # One "<family> <ip>" line per address to test
+  if [[ -n "$given_ip" ]]; then
+    given_ip="$(strip_brackets "$given_ip")"
+    targets="$(ip_family_of "$given_ip") $given_ip"
   else
-    pqc_status="FAIL"
+    targets="$(targets_for "$site")"
   fi
 
-  # 5. Legacy TLS 1.2 ciphers still accepted
-  c_ok=(); c_untest=()
-  for c in "${LEGACY_CIPHERS[@]}"; do
-    if ! can_offer_cipher "$c"; then
-      c_untest+=("$c"); continue
-    fi
-    out="$(s_client_run "$ip" "$site" -tls1_2 -cipher "$c:@SECLEVEL=0")"
-    grep -q "Cipher is $c" <<<"$out" && c_ok+=("$c")
-  done
-  legacy="$(join_or_none "${c_ok[@]+"${c_ok[@]}"}")"
-  legacy_untest="$(join_or_none "${c_untest[@]+"${c_untest[@]}"}")"
+  while read -r fam ip; do
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    [[ "$fam" == auto ]] && fam="unknown"
 
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-    "$ip" "$site" "$PORT" "$ts" "$pqc_status" "$pqc_groups" "$pqc_untest" "$classical" \
-    "$tls_versions" "$tls_untest" "$legacy" "$legacy_untest" \
-    "$cert_pubkey" "$cert_sigalg" "$issuer" "$not_after" >> "$OUT_CSV"
-  echo "[$pqc_status] $site via $ip pqc=$pqc_groups classical=$classical tls=$tls_versions legacy=$legacy cert=$cert_pubkey/$cert_sigalg until=$not_after"
+    if [[ -z "${ip:-}" ]]; then
+      printf ',%s,%s,%s,NO_ADDRESS,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,%s\n' \
+        "$site" "$PORT" "$ts" "$fam" >> "$OUT_CSV"
+      echo "[NO_ADDRESS] $site has no IPv$fam address"
+      continue
+    fi
+
+    if ! tcp_open "$ip" "$PORT"; then
+      printf '%s,%s,%s,%s,UNREACHABLE,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,unknown,%s\n' \
+        "$ip" "$site" "$PORT" "$ts" "$fam" >> "$OUT_CSV"
+      echo "[UNREACHABLE] $site via $(connect_addr "$ip" "$PORT")"
+      continue
+    fi
+
+    # 1. Certificate inventory for this SNI
+    leaf="$(s_client_run "$ip" "$site" 2>/dev/null | "$OPENSSL" x509 2>/dev/null)"
+    issuer="none"; not_after="none"; cert_pubkey="none"; cert_sigalg="none"
+    if [[ -n "$leaf" ]]; then
+      meta="$("$OPENSSL" x509 -noout -issuer -enddate <<<"$leaf" 2>/dev/null)"
+      issuer="$(grep '^issuer=' <<<"$meta" | sed 's/^issuer=//')"
+      not_after="$(grep '^notAfter=' <<<"$meta" | sed 's/^notAfter=//')"
+      text="$("$OPENSSL" x509 -noout -text <<<"$leaf" 2>/dev/null)"
+      cert_sigalg="$(awk '/Signature Algorithm:/ {print $3; exit}' <<<"$text")"
+      keyalg="$(awk -F': *' '/Public Key Algorithm:/ {print $2; exit}' <<<"$text")"
+      bits="$(grep -oE 'Public-Key: \([0-9]+ bit\)' <<<"$text" | grep -oE '[0-9]+' | head -n1)"
+      curve="$(awk -F': *' '/ASN1 OID:/ {print $2; exit}' <<<"$text")"
+      case "$keyalg" in
+        rsaEncryption)  cert_pubkey="RSA-${bits:-?}" ;;
+        id-ecPublicKey) cert_pubkey="EC-${curve:-?}" ;;
+        "")             cert_pubkey="none" ;;
+        *)              cert_pubkey="${keyalg}${bits:+-$bits}" ;;
+      esac
+      issuer="$(sanitize "${issuer:-none}")"
+      not_after="${not_after:-none}"
+      cert_sigalg="${cert_sigalg:-none}"
+    fi
+
+    # 2. TLS versions accepted
+    v_ok=(); v_untest=()
+    for entry in "${TLS_VERSIONS[@]}"; do
+      label="${entry%%:*}"; flag="${entry#*:}"
+      case "$label" in
+        1.3) re='TLSv1\.3' ;;
+        1.2) re='TLSv1\.2' ;;
+        1.1) re='TLSv1\.1' ;;
+        1.0) re='TLSv1(\.0)?' ;;
+      esac
+      case "$(probe_proto "$ip" "$site" "$flag" "$re")" in
+        yes) v_ok+=("$label") ;;
+        untestable) v_untest+=("$label") ;;
+      esac
+    done
+    tls_versions="$(join_or_none "${v_ok[@]+"${v_ok[@]}"}")"
+    tls_untest="$(join_or_none "${v_untest[@]+"${v_untest[@]}"}")"
+
+    # 3. Classical group negotiated on TLS 1.3 when PQC is not offered
+    out="$(s_client_run "$ip" "$site" -tls1_3 -groups X25519:secp256r1:secp384r1)"
+    classical="$(sed -n 's/.*Negotiated TLS1.3 group: *//p' <<<"$out" | head -n1)"
+    [[ -z "$classical" ]] && classical="$(sed -n 's/^Server Temp Key: *//p' <<<"$out" | head -n1 \
+        | awk -F', *' '{ if ($1 == "ECDH" || $1 == "DH") print $2; else print $1 }')"
+    handshake_ok "$out" || classical=""
+    classical="$(sanitize "${classical:-none}")"
+
+    # 4. PQC hybrid groups, one probe per group (TLS 1.3 only)
+    g_ok=(); g_untest=()
+    for g in "${PQC_GROUPS[@]}"; do
+      out="$(s_client_run "$ip" "$site" -tls1_3 -groups "$g")"
+      if local_unsupported "$out"; then
+        g_untest+=("$g")
+      elif grep -qiE "(Negotiated TLS1.3 group|Server Temp Key): *$g" <<<"$out"; then
+        g_ok+=("$g")
+      fi
+    done
+    pqc_groups="$(join_or_none "${g_ok[@]+"${g_ok[@]}"}")"
+    pqc_untest="$(join_or_none "${g_untest[@]+"${g_untest[@]}"}")"
+
+    if [[ " ${g_ok[*]-} " == *" X25519MLKEM768 "* ]]; then
+      pqc_status="PASS"
+    elif [[ ${#g_ok[@]} -gt 0 ]]; then
+      pqc_status="OTHER_HYBRID"
+    elif [[ "$tls_versions" == "none" && "$classical" == "none" ]]; then
+      pqc_status="UNREACHABLE"
+    elif [[ ${#g_untest[@]} -eq ${#PQC_GROUPS[@]} ]]; then
+      pqc_status="UNTESTABLE"
+    else
+      pqc_status="FAIL"
+    fi
+
+    # 5. Legacy TLS 1.2 ciphers still accepted
+    c_ok=(); c_untest=()
+    for c in "${LEGACY_CIPHERS[@]}"; do
+      if ! can_offer_cipher "$c"; then
+        c_untest+=("$c"); continue
+      fi
+      out="$(s_client_run "$ip" "$site" -tls1_2 -cipher "$c:@SECLEVEL=0")"
+      grep -q "Cipher is $c" <<<"$out" && c_ok+=("$c")
+    done
+    legacy="$(join_or_none "${c_ok[@]+"${c_ok[@]}"}")"
+    legacy_untest="$(join_or_none "${c_untest[@]+"${c_untest[@]}"}")"
+
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+      "$ip" "$site" "$PORT" "$ts" "$pqc_status" "$pqc_groups" "$pqc_untest" "$classical" \
+      "$tls_versions" "$tls_untest" "$legacy" "$legacy_untest" \
+      "$cert_pubkey" "$cert_sigalg" "$issuer" "$not_after" "$fam" >> "$OUT_CSV"
+    echo "[$pqc_status] $site via $(connect_addr "$ip" "$PORT") pqc=$pqc_groups classical=$classical tls=$tls_versions legacy=$legacy cert=$cert_pubkey/$cert_sigalg until=$not_after"
+  done <<<"$targets"
 done < "$SITES_FILE"
 
 echo "Done. Evidence written to $OUT_CSV"
