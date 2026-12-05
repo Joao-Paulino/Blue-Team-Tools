@@ -422,6 +422,7 @@ See also [awesome-tor](https://github.com/ajvb/awesome-tor).
 - [MITMEngine](https://github.com/cloudflare/mitmengine) - Golang library for server-side detection of TLS interception events.
 - [Nebula](https://github.com/slackhq/nebula) - Scalable overlay networking tool with a focus on performance, simplicity and security.
 - [OpenVPN](https://openvpn.net/) - Open source, SSL/TLS-based virtual private network (VPN).
+- [pqc-tls-check (own tool)](tools/pqc-tls-check) - Bilingual shell script that checks PQC hybrid key exchange (X25519MLKEM768 and others), TLS versions, legacy TLS 1.2 ciphers and certificate inventory per SNI, with CSV evidence.
 - [Tor](https://torproject.org/) - Censorship circumvention and anonymizing overlay network providing distributed, cryptographically verified name services (`.onion` domains) to enhance publisher privacy and service availability.
 - [WireGuard](https://www.wireguard.com/) - Extremely simple yet fast and modern VPN that utilizes state-of-the-art cryptography.
 
