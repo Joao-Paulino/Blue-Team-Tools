@@ -139,7 +139,11 @@ probe_proto() {
 
 echo "ip,site,port,checked_at_utc,pqc_status,pqc_groups_accepted,pqc_groups_untestable,classical_group_negotiated,tls_versions_accepted,tls_versions_untestable,tls12_legacy_accepted,tls12_legacy_untestable,cert_pubkey,cert_sigalg,cert_issuer,cert_not_after" > "$OUT_CSV"
 
-while read -r f1 f2 _; do
+# "|| [[ -n $line ]]" keeps a last line that has no trailing newline;
+# stripping \r accepts files saved with Windows (CRLF) line endings.
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  read -r f1 f2 _ <<<"$line"
   [[ -z "${f1:-}" || "$f1" == \#* ]] && continue
 
   given_ip=""; raw_line="$f1"
