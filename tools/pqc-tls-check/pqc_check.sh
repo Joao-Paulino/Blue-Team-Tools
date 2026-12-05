@@ -72,10 +72,19 @@ command -v "$OPENSSL" >/dev/null 2>&1 || { echo "ERROR: $OPENSSL not found" >&2;
 [[ -f "$SITES_FILE" ]] || { echo "ERROR: file not found: $SITES_FILE" >&2; exit 1; }
 
 OPENSSL_VER="$("$OPENSSL" version)"
-case "$OPENSSL_VER" in
-  *"OpenSSL 3.5"*|*"OpenSSL 3.6"*|*"OpenSSL 4."*) ;;
-  *) echo "WARNING: $OPENSSL_VER may not support the PQC groups (need 3.5+). Unsupported groups are reported as untestable." >&2 ;;
-esac
+# PQC groups need OpenSSL >= 3.5. Compare major.minor numerically so 3.7+, 4.x and later pass;
+# anything else (older OpenSSL, LibreSSL, unparseable output) gets a warning.
+pqc_capable=0
+if [[ "$OPENSSL_VER" =~ ^OpenSSL[[:space:]]+([0-9]+)\.([0-9]+) ]]; then
+  ossl_major=$((10#${BASH_REMATCH[1]}))
+  ossl_minor=$((10#${BASH_REMATCH[2]}))
+  if (( ossl_major > 3 || (ossl_major == 3 && ossl_minor >= 5) )); then
+    pqc_capable=1
+  fi
+fi
+if (( ! pqc_capable )); then
+  echo "WARNING: $OPENSSL_VER may not support the PQC groups (need OpenSSL 3.5+). Unsupported groups are reported as untestable." >&2
+fi
 
 resolve_target() {
   local host="$1"
